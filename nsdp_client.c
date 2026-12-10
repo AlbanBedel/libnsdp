@@ -9,6 +9,7 @@
 
 #include "nsdp_socket.h"
 #include "nsdp_packet.h"
+#include "nsdp_auth.h"
 
 typedef int (*nsdp_client_on_response_f)(nsdp_packet_t *response,
                                          void *context);
@@ -319,6 +320,23 @@ int nsdp_client_write_property(nsdp_client_t *client,
   return nsdp_client_add_request(client, req);
 }
 
+/* Print a property we can't decode as raw hex */
+static void nsdp_client_print_raw_property(const char *prefix,
+                                           const char *name,
+                                           const nsdp_property_t *property)
+{
+  char value[1024];
+
+  if (nsdp_property_type_hex.to_text(property->data, property->length,
+                                     value, sizeof(value)) < 0)
+    snprintf(value, sizeof(value), "(%u bytes)", property->length);
+
+  if (name)
+    printf("%s%s (0x%04x): %s\n", prefix, name, property->tag, value);
+  else
+    printf("%s0x%04x: %s\n", prefix, property->tag, value);
+}
+
 static int nsdp_client_on_scan_response(nsdp_packet_t *response,
                                         void *context)
 {
@@ -338,15 +356,14 @@ static int nsdp_client_on_scan_response(nsdp_packet_t *response,
          response->server_mac[4], response->server_mac[5]);
 
   nsdp_packet_for_each_property(response, property) {
-    const struct nsdp_property_desc* desc = nsdp_property_get_desc(property);
-    if (desc) {
-      int len = nsdp_property_to_txt(property, value, sizeof(value));
-      if (len >= 0)
-        printf("  %s: %s\n", desc->name, value);
-      else
-        printf("  %s: (not yet printable)\n", desc->name);
-    } else
-      printf("  %04x: (not yet printable)\n", property->tag);
+    const struct nsdp_property_desc* desc;
+    if (property->tag == NSDP_PROPERTY_TERMINATOR)
+      break;
+    desc = nsdp_property_get_desc(property);
+    if (desc && nsdp_property_to_txt(property, value, sizeof(value)) >= 0)
+      printf("  %s: %s\n", desc->name, value);
+    else
+      nsdp_client_print_raw_property("  ", desc ? desc->name : NULL, property);
   }
 
   // don't resend the request
@@ -389,23 +406,26 @@ static int nsdp_client_on_read_response(nsdp_packet_t *response,
     return 1;
   }
 
+  if (response->result) {
+    const struct nsdp_property_desc* desc =
+      nsdp_get_property_desc_from_tag(response->result_tag);
+    printf("Error %u on %s (0x%04x)\n", response->result,
+           desc ? desc->name : "property", response->result_tag);
+  }
+
   nsdp_packet_for_each_property(response, property) {
     const struct nsdp_property_desc* desc;
     if (property->tag == NSDP_PROPERTY_TERMINATOR)
       break;
     count += 1;
     desc = nsdp_property_get_desc(property);
-    if (desc) {
-      int len = nsdp_property_to_txt(property, value, sizeof(value));
-      if (len >= 0)
-        printf("%s: %s\n", desc->desc, value);
-      else
-        printf("%s: (not yet printable)\n", desc->desc);
-    } else
-      printf("0x%04x: (not yet printable)\n", property->tag);
+    if (desc && nsdp_property_to_txt(property, value, sizeof(value)) >= 0)
+      printf("%s: %s\n", desc->desc, value);
+    else
+      nsdp_client_print_raw_property("", desc ? desc->desc : NULL, property);
   }
 
-  if (count == 0)
+  if (count == 0 && !response->result)
     printf("Empty response\n");
 
   event_base_loopbreak(client->ev_base);
@@ -455,8 +475,72 @@ int nsdp_client_do_read(nsdp_client_t* client, int argc, char*const* argv)
 static int nsdp_client_on_write_response(nsdp_packet_t *response,
                                          void *context)
 {
-  // Just dump the response for now
+  nsdp_client_t *client = context;
+
+  if (response && !response->result) {
+    printf("OK\n");
+    event_base_loopbreak(client->ev_base);
+    return 1;
+  }
+
+  // Dump the error
   return nsdp_client_on_read_response(response, context);
+}
+
+static const char *nsdp_client_password;
+
+struct nsdp_client_auth_write {
+  nsdp_client_t			*client;
+  nsdp_client_request_t		*write;
+};
+
+/* Got the nonce, add the authentication to the write request and send it */
+static int nsdp_client_on_auth_nonce(nsdp_packet_t *response, void *context)
+{
+  struct nsdp_client_auth_write *aw = context;
+  nsdp_client_t *client = aw->client;
+  nsdp_client_request_t *write = aw->write;
+  nsdp_property_t *property, *auth = NULL;
+
+  free(aw);
+
+  if (!response) {
+    printf("Timed out!\n");
+    nsdp_client_request_free(write);
+    free(write);
+    event_base_loopbreak(client->ev_base);
+    return 1;
+  }
+
+  nsdp_packet_for_each_property(response, property) {
+    if (property->tag == NSDP_PROPERTY_AUTH_NONCE &&
+        property->length == NSDP_AUTH_NONCE_SIZE) {
+      uint8_t hash[NSDP_AUTH_HASH_SIZE];
+      nsdp_auth_hash(write->packet.server_mac, nsdp_client_password,
+                     property->data, hash);
+      auth = nsdp_property_from_data(NSDP_PROPERTY_AUTH_HASH,
+                                     sizeof(hash), hash);
+      break;
+    }
+  }
+
+  /* Older firmwares don't have the nonce, send the plain password */
+  if (!auth)
+    auth = nsdp_property_from_data(NSDP_PROPERTY_PASSWORD,
+                                   strlen(nsdp_client_password),
+                                   nsdp_client_password);
+  if (!auth) {
+    fprintf(stderr, "Failed to create the authentication property\n");
+    nsdp_client_request_free(write);
+    free(write);
+    event_base_loopbreak(client->ev_base);
+    return 1;
+  }
+
+  /* The authentication must come first */
+  list_add(&auth->list, &write->packet.properties);
+  nsdp_client_add_request(client, write);
+  return 1;
 }
 
 int nsdp_client_do_write(nsdp_client_t* client, int argc, char*const* argv)
@@ -501,7 +585,22 @@ int nsdp_client_do_write(nsdp_client_t* client, int argc, char*const* argv)
   }
   nsdp_packet_add_properties_terminator(&req->packet);
 
-  nsdp_client_add_request(client, req);
+  if (nsdp_client_password) {
+    /* Get a nonce first, the write is sent once we have it */
+    struct nsdp_client_auth_write *aw = calloc(1, sizeof(*aw));
+    if (!aw) {
+      fprintf(stderr, "Failed to allocate the auth context\n");
+      return 1;
+    }
+    aw->client = client;
+    aw->write = req;
+    nsdp_client_read_property(client, mac, NULL,
+                              nsdp_client_on_auth_nonce, aw,
+                              NSDP_PROPERTY_AUTH_NONCE,
+                              NSDP_PROPERTY_TERMINATOR);
+  } else
+    nsdp_client_add_request(client, req);
+
   return nsdp_client_run(client, -1);
 }
 
@@ -517,7 +616,15 @@ int nsdp_drop_privileges(void)
 
 void usage(int ret)
 {
-  printf("Usage: nsdp_client [OPTS] -i INTERFACE [scan|read|write] ...\n");
+  printf("Usage: nsdp_client [OPTS] -i INTERFACE [scan|read|write] ...\n"
+         "\n"
+         "Options:\n"
+         "  -i IFACE   Network interface to use\n"
+         "  -m MAC     Client MAC address to use\n"
+         "  -c PORT    Client UDP port (default 63321)\n"
+         "  -s PORT    Server UDP port (default client port + 1)\n"
+         "  -p PASS    Switch password for write requests, can also be\n"
+         "             given in the NSDP_PASSWORD environment variable\n");
   exit(ret);
 }
 
@@ -535,7 +642,7 @@ int main(int argc, char*const* argv)
 
   srandom(time(NULL));
 
-  while ((opt = getopt(argc, argv, "hm:i:c:s:")) >= 0) {
+  while ((opt = getopt(argc, argv, "hm:i:c:s:p:")) >= 0) {
     switch (opt) {
     case '?':
     case 'h':
@@ -553,8 +660,14 @@ int main(int argc, char*const* argv)
     case 's':
       server_port = atoi(optarg);
       break;
+    case 'p':
+      nsdp_client_password = optarg;
+      break;
     }
   }
+
+  if (!nsdp_client_password)
+    nsdp_client_password = getenv("NSDP_PASSWORD");
 
   if (optind >= argc)
     usage(1);

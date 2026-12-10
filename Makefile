@@ -22,6 +22,7 @@ libnsdp.a_DEPS = \
 	nsdp_property.o \
 	nsdp_property_types.o \
 	nsdp_properties.o \
+	nsdp_auth.o \
 
 all: $(all_DEPS)
 

@@ -8,7 +8,7 @@
 
 void nsdp_packet_init(nsdp_packet_t *pkt)
 {
-  memset(pkt, 0, sizeof(pkt));
+  memset(pkt, 0, sizeof(*pkt));
   INIT_LIST_HEAD(&pkt->properties);
 }
 
@@ -115,6 +115,7 @@ int nsdp_packet_write(const nsdp_packet_t *pkt, void *buffer,
   if (length > max_size)
     return -E2BIG;
 
+  memset(data, 0, NSDP_PKT_HEADER_SIZE);
   data[0x00] = 1; // version
   data[0x01] = pkt->op;
   memcpy(data+0x08, pkt->client_mac, sizeof(nsdp_mac_t));
@@ -148,15 +149,24 @@ int nsdp_packet_read(nsdp_packet_t *pkt, const void *buffer, unsigned size)
     return -EINVAL;
 
   pkt->op = data[1];
+  pkt->result = data[2];
+  pkt->result_tag = nsdp_get_u16be(data+0x04);
   memcpy(pkt->client_mac, data+0x08, sizeof(nsdp_mac_t));
   memcpy(pkt->server_mac, data+0x0e, sizeof(nsdp_mac_t));
   pkt->seq_no = nsdp_get_u16be(data+0x16);
 
   while (pos + NSDP_PROPERTY_HEADER_SIZE <= size) {
-    nsdp_property_t *prop =
-      nsdp_property_from_data(nsdp_get_u16be(data+pos),
-                              nsdp_get_u16be(data+pos+2),
-                              data+pos+NSDP_PROPERTY_HEADER_SIZE);
+    nsdp_tag_t tag = nsdp_get_u16be(data+pos);
+    nsdp_length_t length = nsdp_get_u16be(data+pos+2);
+    nsdp_property_t *prop;
+
+    // Don't read past the end of the packet, error responses
+    // may carry a truncated property list
+    if (pos + NSDP_PROPERTY_HEADER_SIZE + length > size)
+      break;
+
+    prop = nsdp_property_from_data(tag, length,
+                                   data+pos+NSDP_PROPERTY_HEADER_SIZE);
     if (!prop)
       return -ENOMEM;
     err = nsdp_packet_add_property(pkt, prop);
@@ -164,7 +174,11 @@ int nsdp_packet_read(nsdp_packet_t *pkt, const void *buffer, unsigned size)
       nsdp_property_free(prop);
       return err;
     }
-    pos += NSDP_PROPERTY_HEADER_SIZE + prop->length;
+    pos += NSDP_PROPERTY_HEADER_SIZE + length;
+
+    // Ignore anything after the terminator
+    if (tag == NSDP_PROPERTY_TERMINATOR)
+      break;
   }
 
   return pos;

@@ -29,6 +29,8 @@ typedef struct nsdp_packet {
   nsdp_mac_t		client_mac;
   nsdp_mac_t		server_mac;
   nsdp_seq_no_t		seq_no;
+  uint8_t		result;		// error code in responses, 0 on success
+  nsdp_tag_t		result_tag;	// tag that caused the error
   struct list_head	properties;
 } nsdp_packet_t;
 
