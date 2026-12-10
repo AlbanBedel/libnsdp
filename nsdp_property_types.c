@@ -164,6 +164,58 @@ static int nsdp_read_str_property(const void *data, unsigned data_size,
 }
 NSDP_PROPERTY_TYPE(str);
 
+static int nsdp_write_hex_property(const char* txt, void *data,
+                                   unsigned data_size)
+{
+  uint8_t *buf = data;
+  unsigned len = 0;
+  int hi = -1;
+
+  for (; *txt ; txt += 1) {
+    int v;
+    if (*txt >= '0' && *txt <= '9')
+      v = *txt - '0';
+    else if (*txt >= 'a' && *txt <= 'f')
+      v = *txt - 'a' + 10;
+    else if (*txt >= 'A' && *txt <= 'F')
+      v = *txt - 'A' + 10;
+    else if (*txt == ':' || *txt == ' ' || *txt == '-')
+      continue;
+    else
+      return -EINVAL;
+
+    if (hi < 0) {
+      hi = v;
+      continue;
+    }
+    if (data_size > 0) {
+      if (len >= data_size)
+        return -E2BIG;
+      buf[len] = (hi << 4) | v;
+    }
+    len += 1;
+    hi = -1;
+  }
+
+  return hi < 0 ? len : -EINVAL;
+}
+
+static int nsdp_read_hex_property(const void *data, unsigned data_size,
+                                  char* txt, unsigned txt_size)
+{
+  const uint8_t *buf = data;
+  unsigned i;
+
+  if (txt_size < data_size * 2 + 1)
+    return -E2BIG;
+
+  for (i = 0 ; i < data_size ; i += 1)
+    sprintf(txt + i * 2, "%02" PRIx8, buf[i]);
+  txt[data_size * 2] = 0;
+  return data_size;
+}
+NSDP_PROPERTY_TYPE(hex);
+
 static int nsdp_write_u8_property(const char* txt, void *data,
                                   unsigned data_size)
 {
@@ -369,7 +421,7 @@ static int nsdp_read_vlan_members_property(const void *data,
                                            char* txt, unsigned txt_size)
 {
   const uint8_t *stat = data;
-  char desc[9];
+  char desc[9], tagged[9];
   int i, desc_pos = 0;
 
   if (data_size < 3)
@@ -381,8 +433,118 @@ static int nsdp_read_vlan_members_property(const void *data,
   }
   desc[desc_pos++] = 0;
 
-  snprintf(txt, txt_size, "%" PRId16 ":%s",
-           nsdp_get_u16be(stat), desc);
+  if (data_size < 4) {
+    snprintf(txt, txt_size, "%" PRIu16 ":%s", nsdp_get_u16be(stat), desc);
+    return 3;
+  }
+
+  // 802.1Q: the last byte gives the tagged ports
+  desc_pos = 0;
+  for (i = 0 ; i < 8 ; i += 1) {
+    if (stat[3] & (0x80 >> i))
+      tagged[desc_pos++] = (char)i+'1';
+  }
+  tagged[desc_pos++] = 0;
+
+  snprintf(txt, txt_size, "%" PRIu16 ":%s:%s",
+           nsdp_get_u16be(stat), desc, tagged);
   return 4;
 }
 NSDP_RO_PROPERTY_TYPE(vlan_members);
+
+/* Port number followed by a u8 value */
+static int nsdp_write_port_u8_property(const char* txt, void *data,
+                                       unsigned data_size)
+{
+  unsigned port, val;
+  uint8_t *buf = data;
+
+  if (data_size == 0)
+    return 2;
+  if (data_size < 2)
+    return -E2BIG;
+  if (sscanf(txt, "%u:%u", &port, &val) != 2)
+    return -EINVAL;
+  if (port > 0xFF || val > 0xFF)
+    return -ERANGE;
+
+  buf[0] = port;
+  buf[1] = val;
+  return 2;
+}
+
+static int nsdp_read_port_u8_property(const void *data, unsigned data_size,
+                                      char* txt, unsigned txt_size)
+{
+  const uint8_t *buf = data;
+
+  if (data_size != 2)
+    return -EINVAL;
+
+  snprintf(txt, txt_size, "%u:%u", buf[0], buf[1]);
+  return 2;
+}
+NSDP_PROPERTY_TYPE(port_u8);
+
+/* Port number followed by a big endian u32 value */
+static int nsdp_write_port_u32_property(const char* txt, void *data,
+                                        unsigned data_size)
+{
+  unsigned port;
+  unsigned long val;
+  uint8_t *buf = data;
+
+  if (data_size == 0)
+    return 5;
+  if (data_size < 5)
+    return -E2BIG;
+  if (sscanf(txt, "%u:%lu", &port, &val) != 2)
+    return -EINVAL;
+  if (port > 0xFF || val > 0xFFFFFFFFUL)
+    return -ERANGE;
+
+  buf[0] = port;
+  nsdp_set_u16be(buf + 1, val >> 16);
+  nsdp_set_u16be(buf + 3, val & 0xFFFF);
+  return 5;
+}
+
+static int nsdp_read_port_u32_property(const void *data, unsigned data_size,
+                                       char* txt, unsigned txt_size)
+{
+  const uint8_t *buf = data;
+
+  if (data_size != 5)
+    return -EINVAL;
+
+  snprintf(txt, txt_size, "%u:%" PRIu32, buf[0], nsdp_get_u32be(buf + 1));
+  return 5;
+}
+NSDP_PROPERTY_TYPE(port_u32);
+
+static const struct nsdp_enumeration qos_mode_enum[] = {
+  {
+    .value = 1,
+    .name  = "port-based",
+  },{
+    .value = 2,
+    .name  = "802.1p",
+  },{
+  }
+};
+NSDP_ENUM_PROPERTY_TYPE(qos_mode, u8);
+
+/* Serial number: a flag byte followed by a NUL terminated string */
+static int nsdp_read_serial_number_property(const void *data,
+                                            unsigned data_size,
+                                            char* txt, unsigned txt_size)
+{
+  const char *str = (const char *)data + 1;
+
+  if (data_size < 2)
+    return -EINVAL;
+
+  snprintf(txt, txt_size, "%.*s", (int)strnlen(str, data_size - 1), str);
+  return data_size;
+}
+NSDP_RO_PROPERTY_TYPE(serial_number);
